@@ -202,6 +202,15 @@ curl "http://localhost:8080/provider?name=temp"
 
 Only one provider receives each change request.
 
+### Adding Providers During a Poll
+
+Do not cancel an active poll to change its names. When the registry answers a
+poll, it removes the returned requests from its queue. If the client aborts the
+poll at that moment, those requests are lost.
+
+The Go client starts a new poll for all names 50 ms after a provider joins. The
+older poll continues until it ends, and the client delivers its requests.
+
 ### Response on Timeout
 
 If no change requests within wait duration:

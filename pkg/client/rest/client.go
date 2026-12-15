@@ -26,6 +26,8 @@ type Client struct {
 	providerSubs     map[string]*providerSubscription
 	providerBatchCtx context.Context
 	providerBatchCxl context.CancelFunc
+	// providerJoined tells the running poller that a provider joined.
+	providerJoined chan struct{}
 
 	// Polling intervals (configurable for testing)
 	ConsumerPollInterval time.Duration // defaults to 5s

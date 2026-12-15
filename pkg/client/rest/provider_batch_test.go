@@ -166,3 +166,91 @@ func TestProviderBatchPolling_DynamicProviders(t *testing.T) {
 		t.Error("Timeout waiting for remaining provider change request")
 	}
 }
+
+// TestProviderJoiningDuringPoll checks that a provider that joins during a long
+// poll is polled after a short debounce, and that the outdated poll is neither
+// cancelled nor ignored: the registry removes a request when it answers, so an
+// aborted answer would lose the request.
+func TestProviderJoiningDuringPoll(t *testing.T) {
+	releaseFirst := make(chan struct{})
+	firstCancelled := atomic.Bool{}
+	joinedPolls := atomic.Int32{}
+	polls := make(chan []string, 10)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		names := r.URL.Query()["name"]
+		polls <- names
+		registers := map[string]rest.ProviderGetRegister{}
+		switch len(names) {
+		case 1: // the outdated poll answers late
+			select {
+			case <-releaseFirst:
+				registers["a"] = rest.ProviderGetRegister{Value: 1.0}
+			case <-r.Context().Done():
+				firstCancelled.Store(true)
+				return
+			}
+		case 2: // only the first poll for both names has a request
+			if joinedPolls.Add(1) == 1 {
+				registers["b"] = rest.ProviderGetRegister{Value: 2.0}
+			}
+		}
+		if len(registers) == 0 {
+			<-r.Context().Done() // a long poll without requests
+			return
+		}
+		json.NewEncoder(w).Encode(rest.ProviderGetResponse{Registers: registers})
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	client.ProviderPollInterval = 30 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	_, requestsA, err := client.Provide(ctx, "a", 0.0, nil, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := <-polls; len(names) != 1 || names[0] != "a" {
+		t.Fatalf("first poll names = %v, want [a]", names)
+	}
+	_, requestsB, err := client.Provide(ctx, "b", 0.0, nil, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case names := <-polls:
+		if len(names) != 2 || names[0] != "a" || names[1] != "b" {
+			t.Fatalf("second poll names = %v, want [a b]", names)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the joined provider was not polled within one second")
+	}
+	select {
+	case value := <-requestsB:
+		if value != 2.0 {
+			t.Fatalf("b request = %v, want 2", value)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("b did not receive its change request")
+	}
+
+	close(releaseFirst)
+	select {
+	case value := <-requestsA:
+		if value != 1.0 {
+			t.Fatalf("a request = %v, want 1", value)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the outdated poll did not deliver its change request")
+	}
+	if firstCancelled.Load() {
+		t.Fatal("the outdated poll was cancelled")
+	}
+}
