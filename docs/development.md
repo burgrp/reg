@@ -83,6 +83,43 @@ mypy clients/python/src
 LOG_LEVEL=debug ./reg serve
 ```
 
+### Run the MCP Server
+
+The default transport remains stdio. From v1.0.19, `--http` enables a
+Streamable HTTP endpoint at `/mcp`:
+
+```bash
+REGISTRY=http://127.0.0.1:8080 ./reg mcp
+REGISTRY=http://127.0.0.1:8080 ./reg mcp --http 127.0.0.1:8081 --mode ro
+```
+
+HTTP clients connect to `http://127.0.0.1:8081/mcp`. This is MCP over HTTP
+on TCP, not a raw TCP JSON-RPC transport. HTTP mode is stateless and returns
+JSON responses. `--mode ro` registers only the two read tools and rejects
+direct calls to `request_change`. **RO is the default for HTTP and stdio.**
+Existing clients that need writes must explicitly add `--mode rw`,
+which exposes all three tools.
+Invalid modes fail before the server starts.
+Tools use one-shot REST consumer operations rather than long-lived
+subscriptions, so concurrent clients can read the same register.
+Registry HTTP operations have a five-second timeout. Read/write errors
+become MCP tool errors; `request_change` reports success only after HTTP
+202 Accepted, which does not confirm the actual device value.
+SIGINT/SIGTERM cancels active requests and shuts down the
+HTTP server with a ten-second grace period. Listen and shutdown failures
+are returned to the CLI.
+
+HTTP mode has no built-in authentication or TLS. Bind to loopback for local
+use, or protect remote access with a trusted network and authenticated
+proxy. Cross-origin browser POST requests are rejected; this is not
+authentication. In RW mode, `request_change` can control connected devices.
+
+Run transport tests against an isolated local registry:
+
+```bash
+go test -race ./cmd -run TestMCP
+```
+
 ### Úroveň logování
 
 Od v1.0.17 řídí `LOG_LEVEL` diagnostické logování **všech příkazů**, včetně

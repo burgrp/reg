@@ -254,35 +254,42 @@ Press Ctrl+C to stop providing (register expires after TTL).
 
 ### `mcp` Command
 
-Starts an MCP (Model Context Protocol) stdio server for AI assistant integration:
+Starts an MCP (Model Context Protocol) server for AI assistant integration:
 
 ```bash
 export REGISTRY=http://localhost:8080
 ./reg mcp
+./reg mcp --http 127.0.0.1:8081 --mode ro
 ```
 
 **Behavior:**
 - Requires `REGISTRY` environment variable (e.g., `http://localhost:8080`)
-- Communicates over stdin/stdout using JSON-RPC 2.0
+- Communicates over stdin/stdout using JSON-RPC 2.0 by default
+- `--http` serves stateless Streamable HTTP with JSON responses at `/mcp`
+- `--mode ro` registers only read tools; direct `request_change` calls are rejected
+- RO is the default for both transports; existing write clients must add `--mode rw`
+- HTTP has no authentication or TLS; restrict access to trusted networks or an authenticated proxy
+- Cross-origin browser POST requests are rejected
 - Designed for use with MCP clients like Copilot CLI, Cline, etc.
-- Blocks indefinitely, processing JSON-RPC requests
+- SIGINT/SIGTERM cancels requests; HTTP shutdown has a ten-second grace period
 
 **MCP Tools Exposed:**
 
 1. **`get_register`** - Get a register's current value and metadata
    - Input: `name` (string)
    - Returns: Register value and metadata as text
-   - Uses `Consume()` to get current value
+   - Uses a one-shot REST consumer read
 
 2. **`list_registers`** - List all registers with their values
    - Input: None
    - Returns: Formatted list of all registers with values and metadata
-   - Uses `ConsumeAll()` to get all current registers
+   - Uses a one-shot REST consumer snapshot, without subscriptions
 
 3. **`request_change`** - Request a value change (consumer operation)
    - Input: `name` (string), `value` (any JSON type)
    - Returns: Confirmation that request was sent
-   - Uses `Consume()` to send change request to provider
+   - Available only with `--mode rw`
+   - Waits for HTTP 202 Accepted from the REST consumer endpoint
 
 **Implementation:**
 - Location: `cmd/mcp.go`
@@ -292,7 +299,8 @@ export REGISTRY=http://localhost:8080
 
 **Error Handling:**
 - Connection errors returned with `IsError: true` flag
-- Timeouts (100ms for get/list operations) treated as "not found"
+- Registry HTTP operations have a five-second timeout
+- Registry read and write errors are returned with `IsError: true`, not empty results or success messages
 - Graceful handling of context cancellation
 
 Press Ctrl+C to stop the MCP server.
@@ -303,7 +311,7 @@ Press Ctrl+C to stop the MCP server.
 cmd/
   serve.go           - Serve command, signal handling, shutdown coordination
   provide.go         - Provide command, stdin/stdout interaction
-  mcp.go             - MCP stdio server command, AI assistant integration
+  mcp.go             - MCP stdio and Streamable HTTP server command
   root.go            - Root command, subcommand registration
 pkg/
   client/

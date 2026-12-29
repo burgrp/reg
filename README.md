@@ -111,13 +111,27 @@ export REGISTRY=http://localhost:8080
 export REGISTRY=http://localhost:8080
 ./reg mcp
 
+# Explicitly allow consumer change requests
+./reg mcp --mode rw
+
+# Start a Streamable HTTP MCP endpoint at /mcp instead of stdio
+./reg mcp --http 127.0.0.1:8081 --mode ro
+
 # The MCP server exposes tools for AI assistants:
 # - get_register: Get register value and metadata
 # - list_registers: List all registers
-# - request_change: Request value change (consumer operation)
+# - request_change: Request value change (only with --mode rw)
 ```
 
 Use with MCP clients like Claude Desktop, Cline, or other MCP-compatible tools.
+For HTTP clients, use `http://127.0.0.1:8081/mcp` and the Streamable HTTP
+transport, not raw TCP. The HTTP server is stateless and returns JSON responses.
+`--mode ro` exposes only `get_register` and `list_registers`; `request_change`
+is not registered and direct calls are rejected. **RO is the default for both
+transports.** Existing clients that need writes must explicitly add `--mode rw`.
+It has no built-in authentication or TLS: expose it only on trusted networks
+or behind an authenticated proxy. Cross-origin browser POST requests are
+rejected, but this does not replace authentication. In RW mode, `request_change` can control connected devices.
 
 ### Using the API
 
@@ -184,7 +198,7 @@ curl -X PUT http://localhost:8080/consumer \
 
 - **Protocol-agnostic core** - Clean separation between business logic and transport
 - **REST API** - Simple HTTP interface with JSON
-- **MCP Server** - Model Context Protocol stdio server for AI assistant integration
+- **MCP Server** - Model Context Protocol over stdio or Streamable HTTP for AI assistant integration
 - **Long polling** - Efficient real-time updates without WebSockets
 - **Automatic TTL management** - Registers expire automatically if not refreshed
 - **Change requests** - Consumers can request value changes from providers
