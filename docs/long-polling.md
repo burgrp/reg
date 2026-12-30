@@ -84,8 +84,8 @@ type Listeners[T any] struct {
 }
 ```
 
-When a register value changes:
-1. Core calls `valueChangeListeners.Notify(names)`
+When a provider batch changes register values or metadata:
+1. Core stores the entire batch, then calls `valueChangeListeners.Notify(name)` for each changed register
 2. All registered listeners receive notification
 3. Listeners wake up their waiting HTTP handlers
 4. Handlers return responses to clients
@@ -113,7 +113,9 @@ Wait for any of multiple registers to change:
 curl "http://localhost:8080/consumer?name=temp&name=humidity&wait=5s"
 ```
 
-Returns when ANY of the requested registers changes.
+Returns when ANY of the requested registers changes. The response is a
+snapshot of all requested names. It cannot split a single provider PUT,
+but it may include newer updates by the time the snapshot is taken.
 
 ### Default Behavior (No Wait)
 

@@ -21,6 +21,13 @@ type Register struct {
 	ttl      time.Time
 }
 
+// RegisterUpdate describes a provider value and its relative lifetime.
+type RegisterUpdate struct {
+	Value    any
+	Metadata Metadata
+	TTL      time.Duration
+}
+
 // Registry is the protocol-agnostic registry implementation
 type Registry struct {
 	registers   map[string]*Register
@@ -154,25 +161,38 @@ func (r *Registry) WaitForChangeWithContext(ctx context.Context, names []string,
 
 // SetRegister sets the value and metadata of a register - called by providers
 func (r *Registry) SetRegister(name string, value any, metadata Metadata, ttl time.Duration) {
+	r.SetRegisters(map[string]RegisterUpdate{
+		name: {Value: value, Metadata: metadata, TTL: ttl},
+	})
+}
+
+// SetRegisters publishes one batch atomically with a common TTL origin.
+func (r *Registry) SetRegisters(updates map[string]RegisterUpdate) {
 	r.registersMu.Lock()
 	defer r.registersMu.Unlock()
 
-	reg, exists := r.registers[name]
-	if !exists {
-		reg = &Register{}
-		r.registers[name] = reg
+	now := time.Now()
+	changed := make([]string, 0, len(updates))
+	for name, update := range updates {
+		reg, exists := r.registers[name]
+		if !exists {
+			reg = &Register{}
+			r.registers[name] = reg
+		}
+
+		if update.TTL <= 0 {
+			update.TTL = defaultTTL
+		}
+		reg.ttl = now.Add(update.TTL)
+		if !exists || !reflect.DeepEqual(reg.Value, update.Value) || !reflect.DeepEqual(reg.Metadata, update.Metadata) {
+			changed = append(changed, name)
+			r.logger.Debug("register changed", "name", name, "value", update.Value, "ttl", update.TTL)
+		}
+		reg.Value = update.Value
+		reg.Metadata = update.Metadata
 	}
 
-	if ttl <= 0 {
-		ttl = defaultTTL
-	}
-	reg.ttl = time.Now().Add(ttl)
-
-	changed := !exists || !reflect.DeepEqual(reg.Value, value) || !reflect.DeepEqual(reg.Metadata, metadata)
-	reg.Value = value
-	reg.Metadata = metadata
-	if changed {
-		r.logger.Debug("register changed", "name", name, "value", value, "ttl", ttl)
+	for _, name := range changed {
 		r.valueChangeListeners.Notify(name)
 	}
 }

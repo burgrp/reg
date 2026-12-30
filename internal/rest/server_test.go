@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -283,6 +284,37 @@ func TestProviderPut_InvalidJSON(t *testing.T) {
 	}
 }
 
+func TestProviderPut_ConcurrentSnapshots(t *testing.T) {
+	server := newTestServer()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 200 {
+			body := fmt.Sprintf(`{"registers":{"sequence":{"value":%d},"power":{"value":%d}}}`, i, i)
+			req := httptest.NewRequest(http.MethodPut, "/provider", bytes.NewBufferString(body))
+			response := httptest.NewRecorder()
+			server.handleProvider(response, req)
+			if response.Code != http.StatusNoContent {
+				t.Errorf("unexpected provider status %d", response.Code)
+				return
+			}
+		}
+	}()
+
+	for {
+		snapshot := server.registry.WaitForChange([]string{"sequence", "power"}, 0)
+		if snapshot["sequence"].Value != snapshot["power"].Value {
+			<-done
+			t.Fatalf("read a partial provider batch: %v", snapshot)
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+}
+
 func TestProviderPut_RequiresValueButAllowsNull(t *testing.T) {
 	server := newTestServer()
 	for _, body := range []string{`{}`, `{"registers":null}`} {
@@ -295,15 +327,15 @@ func TestProviderPut_RequiresValueButAllowsNull(t *testing.T) {
 	}
 
 	missing := httptest.NewRequest(http.MethodPut, "/provider", bytes.NewBufferString(
-		`{"registers":{"temp":{}}}`,
+		`{"registers":{"humidity":{"value":60},"temp":{}}}`,
 	))
 	missingResponse := httptest.NewRecorder()
 	server.handleProvider(missingResponse, missing)
 	if missingResponse.Code != http.StatusBadRequest {
 		t.Fatalf("Expected missing value status 400, got %d", missingResponse.Code)
 	}
-	if registers := server.registry.WaitForChange([]string{"temp"}, 0); len(registers) != 0 {
-		t.Fatalf("Missing value request must not create a register, got %v", registers)
+	if registers := server.registry.WaitForChange(nil, 0); len(registers) != 0 {
+		t.Fatalf("Missing value must reject the entire batch, got %v", registers)
 	}
 
 	nullValue := httptest.NewRequest(http.MethodPut, "/provider", bytes.NewBufferString(

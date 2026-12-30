@@ -202,6 +202,7 @@ curl -X PUT http://localhost:8080/consumer \
 - **Long polling** - Efficient real-time updates without WebSockets
 - **Automatic TTL management** - Registers expire automatically if not refreshed
 - **Change requests** - Consumers can request value changes from providers
+- **Atomic provider batches** - Publish related values in one `PUT /provider` and read them together in one `GET /consumer`
 - **Batched operations** - Client library batches multiple subscriptions efficiently
 - **Graceful shutdown** - Clean shutdown with signal handling
 - **No dependencies** - Minimal external dependencies, easy to deploy

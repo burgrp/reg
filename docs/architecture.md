@@ -30,7 +30,8 @@ type Register struct {
 
 #### Core Operations
 
-- `SetRegister(name, value, metadata, ttl)` - Create or update a register
+- `SetRegisters(updates)` - Publish a batch with a common start time for its TTLs
+- `SetRegister(name, value, metadata, ttl)` - Publish a single-register batch
 - `WaitForChange(names, duration)` - Read registers with optional long polling
 - `RequestChange(name, value)` - Queue a change request from consumer
 - `WaitForChangeRequests(names, duration)` - Provider polls for change requests
@@ -113,11 +114,11 @@ REST Client (pkg/client/rest)
        v
 REST Server (internal/rest)
        |
-       | (3) SetRegister()
+       | (3) SetRegisters()
        v
 Registry Core (internal/registry)
        |
-       | (4) Store register with TTL
+       | (4) Store all updates under one write lock, then notify
        v
 In-Memory Storage
 ```
@@ -181,6 +182,9 @@ Consumer                    Registry                    Provider
 ### Thread Safety
 
 - **Registry Core** - Uses `sync.RWMutex` for register map and request queues
+- **Snapshots** - A provider PUT holds the register write lock through all
+  updates and notifications. A consumer GET copies all requested registers
+  under a single read lock.
 - **Listeners** - Separate mutex for callback management
 - **Client Batching** - Per-client mutex protects subscription maps
 

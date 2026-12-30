@@ -76,6 +76,18 @@ Content-Type: application/json
   - `metadata` (optional) - Object with string keys; supplying it replaces the current metadata
   - `ttl` (optional) - Duration string, defaults to 10 seconds if omitted
 
+**Batch semantics:** One request updates all its registers atomically. The
+server validates the whole batch before changing any value, metadata or TTL.
+All TTLs start at the same instant, even when their durations differ.
+Refreshing an unchanged register extends its TTL without waking consumers.
+Notifications for new or changed values or metadata follow the complete update.
+
+For example, publish the temperature and humidity above together and read
+both with `GET /consumer?name=temperature&name=humidity`. A concurrent read
+sees the state before or after that PUT, never half of it. Separate PUTs or
+GETs do not provide this guarantee. This does not apply to change requests
+sent to `PUT /consumer`.
+
 **Response:**
 - Status: `204 No Content`
 
@@ -191,6 +203,8 @@ GET /consumer?name=<name>&wait=<duration>
   - Any requested register value changes
   - Wait duration expires
   - Server shutdown begins
+- Each response is one current snapshot, not a queue of updates. A later
+  batch may supersede an earlier one before the consumer reads it.
 
 **Example:**
 

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/burgrp/reg/internal/registry"
 )
 
 // ProviderPutRegister represents a register update from a provider
@@ -83,16 +85,20 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "registers is required", http.StatusBadRequest)
 			return
 		}
-		for _, reg := range req.Registers {
+		updates := make(map[string]registry.RegisterUpdate, len(req.Registers))
+		for name, reg := range req.Registers {
 			if !reg.valuePresent {
 				http.Error(w, "register value is required", http.StatusBadRequest)
 				return
 			}
+			updates[name] = registry.RegisterUpdate{
+				Value:    reg.Value,
+				Metadata: reg.Metadata,
+				TTL:      time.Duration(reg.TTL),
+			}
 		}
 
-		for name, reg := range req.Registers {
-			s.registry.SetRegister(name, reg.Value, reg.Metadata, time.Duration(reg.TTL))
-		}
+		s.registry.SetRegisters(updates)
 
 		w.WriteHeader(http.StatusNoContent)
 		return

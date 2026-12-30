@@ -55,6 +55,35 @@ func TestSetRegister_Update(t *testing.T) {
 	}
 }
 
+func TestSetRegisters_NotificationsAndExpiration(t *testing.T) {
+	reg := newTestRegistry()
+	reg.SetRegister("steady", 0, nil, time.Minute)
+	reg.SetRegister("power", 42, Metadata{"unit": "W"}, time.Minute)
+
+	notified := make(map[string]int)
+	reg.valueChangeListeners.Add(func(name string) {
+		// Notifications run synchronously under the registry write lock.
+		if reg.registers["sequence"] == nil || reg.registers["power"].Metadata["unit"] != "mW" {
+			t.Errorf("notified %q before the complete batch was stored", name)
+		}
+		notified[name]++
+	})
+	reg.SetRegisters(map[string]RegisterUpdate{
+		"sequence": {Value: 1, TTL: 3 * time.Second},
+		"power":    {Value: 42, Metadata: Metadata{"unit": "mW"}, TTL: 3 * time.Second},
+		"steady":   {Value: 0},
+	})
+
+	if len(notified) != 2 || notified["power"] != 1 || notified["sequence"] != 1 {
+		t.Fatalf("expected notifications only for the two changes, got %v", notified)
+	}
+	snapshot := reg.WaitForChange(nil, 0)
+	expiry := snapshot["sequence"].ttl
+	if !snapshot["power"].ttl.Equal(expiry) || snapshot["steady"].ttl.Sub(expiry) != defaultTTL-3*time.Second {
+		t.Fatalf("expected both changed and refreshed TTLs to start together, got %v", snapshot)
+	}
+}
+
 func TestSetRegister_MetadataOnlyUpdateNotifies(t *testing.T) {
 	reg := newTestRegistry()
 	reg.SetRegister("temp", 25.0, Metadata{"unit": "C"}, 10*time.Second)
