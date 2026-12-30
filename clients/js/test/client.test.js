@@ -99,11 +99,8 @@ describe('Client', () => {
       ;[first, second, other].forEach((sub, index) => sub.on('value', update => values[index].push(update)))
       const temperature = { temp: { value: 21.5, metadata: { unit: 'celsius' } } }
 
-      for (let index = 0; index < 3; index++) {
-        respond({ registers: temperature })
-        await tick()
-      }
-      respond({ registers: { humidity: { value: 55 } } })
+      await tick()
+      respond({ registers: { ...temperature, humidity: { value: 55 } } })
       await tick()
       respond({ registers: { temp: {}, humidity: { value: 55 } } })
       await tick()
@@ -131,6 +128,7 @@ describe('Client', () => {
       t.after(() => sub.stop())
       sub.on('value', value => values.push(value))
 
+      await tick()
       respond({ registers: { temp: { value: 21.5, metadata: { unit: 'celsius' } } } })
       await tick()
       respond({ registers: { temp: { value: 21.5, metadata: { unit: 'celsius' } } } })
@@ -164,6 +162,7 @@ describe('Client', () => {
       t.after(() => sub.stop())
       sub.on('value', value => values.push(value.value))
 
+      await tick()
       respondError()
       await tick()
       assert.deepEqual(values, [null])
@@ -183,13 +182,8 @@ describe('Client', () => {
       const values = [[], [], []]
       ;[first, second, other].forEach((sub, index) => sub.on('value', update => values[index].push(update.value)))
 
-      respond({ registers: { temp: { value: 21.5 } } })
       await tick()
-      respond({ registers: { temp: { value: 21.5 } } })
-      await tick()
-      respond({ registers: { temp: { value: 21.5 } } })
-      await tick()
-      respond({ registers: { humidity: { value: 55 } } })
+      respond({ registers: { temp: { value: 21.5 }, humidity: { value: 55 } } })
       await tick()
       respond({ registers: { temp: { value: 21.5 }, humidity: { value: 55 } } })
       await tick()
@@ -206,6 +200,7 @@ describe('Client', () => {
       t.after(() => sub.stop())
       sub.on('value', update => values.push(update.value))
 
+      await tick()
       respond({ registers: { temp: { value: 21.5 } } }, 200, 1)
       await tick()
       respondError('delayed initial failure')
@@ -222,6 +217,7 @@ describe('Client', () => {
       t.after(() => sub.stop())
       sub.on('value', update => values.push(update.value))
 
+      await tick()
       respond({ registers: { temp: { value: 21.5 } } })
       await tick()
       respondError()
@@ -229,14 +225,15 @@ describe('Client', () => {
       assert.deepEqual(values, [21.5])
     })
 
-    it('does not emit null when a subscription is intentionally stopped', async () => {
-      const { fetchFn } = createControllableFetch()
-      const client = new Client('http://localhost:8080', { fetch: fetchFn })
+    it('does not fetch or emit null for a subscription stopped before the batch starts', async t => {
+      const fetch = t.mock.fn(createControllableFetch().fetchFn)
+      const client = new Client('http://localhost:8080', { fetch })
       const values = []
       const sub = client.consume('temp')
       sub.on('value', update => values.push(update.value))
       sub.stop()
       await tick()
+      assert.equal(fetch.mock.callCount(), 0)
       assert.deepEqual(values, [])
     })
 
@@ -455,63 +452,78 @@ describe('Client', () => {
       sub.stop()
     })
 
-    it('batches multiple consume() subscriptions into one poll request', async () => {
-      const urlsCalled = []
-      const queue = []
+    it('batches active names into both the initial snapshot and the first poll', async t => {
+      const { fetchFn, respond, pendingURLs } = createControllableFetch()
+      const client = new Client('http://localhost:8080', { fetch: fetchFn })
+      const sequence = client.consume('sequence')
+      const power = client.consume('power')
+      const duplicate = client.consume('power')
+      client.consume('stopped').stop()
+      t.after(() => { sequence.stop(); power.stop(); duplicate.stop() })
 
-      // Controllable mock that also records URLs (avoids tight microtask loop)
-      const fetchFn = (url, options) => {
-        urlsCalled.push(url.toString())
-        return new Promise((resolve, reject) => {
-          const entry = { resolve, reject }
-          queue.push(entry)
-          options?.signal?.addEventListener('abort', () => {
-            const idx = queue.indexOf(entry)
-            if (idx !== -1) queue.splice(idx, 1)
-            const err = new Error('The operation was aborted')
-            err.name = 'AbortError'
-            reject(err)
-          })
-        })
+      const snapshots = []
+      let watts
+      sequence.on('value', ({ value }) => queueMicrotask(() => snapshots.push([value, watts])))
+      power.on('value', ({ value }) => { watts = value })
+      await tick()
+
+      const requests = pendingURLs().map(url => new URL(url).searchParams)
+      assert.deepEqual(requests.map(p => p.has('wait')), [false, true])
+      for (const params of requests) {
+        assert.deepEqual(params.getAll('name'), ['sequence', 'power'])
       }
+      respond({ registers: { sequence: { value: 1 }, power: { value: 0 } } })
+      await tick()
+      respond({ registers: { sequence: { value: 2 }, power: { value: 420 } } })
+      await tick()
+      assert.deepEqual(snapshots, [[1, 0], [2, 420]])
+    })
 
-      const respond = (body) => {
-        const entry = queue.shift()
-        if (!entry) throw new Error('No pending fetch to respond to')
-        entry.resolve({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) })
-      }
+    it('ignores late partial reads when a new subscription expands the snapshot', async t => {
+      const { fetchFn, respond, pendingURLs } = createControllableFetch()
+      // Simulate responses already in flight even after the transport was aborted.
+      const client = new Client('http://localhost:8080', { fetch: url => fetchFn(url) })
+      const first = client.consume('sequence')
+      const values = []
+      first.on('value', ({ value }) => values.push(value))
+      await tick()
+      const second = client.consume('power')
+      t.after(() => { first.stop(); second.stop() })
+      await tick()
 
-      const client = new Client('http://localhost:8080', {
-        fetch: fetchFn,
-        consumerPollInterval: 60000, // long interval — only the initial batch poll matters
+      const requests = pendingURLs().map(url => new URL(url).searchParams)
+      assert.deepEqual(requests.slice(2).map(p => p.getAll('name')), [
+        ['sequence', 'power'], ['sequence', 'power'],
+      ])
+      respond({ registers: { sequence: { value: 2 }, power: { value: 420 } } }, 200, 2)
+      await tick()
+      respond({ registers: { sequence: { value: 1 } } })
+      respond({ registers: { sequence: { value: 1 } } })
+      await tick()
+      assert.deepEqual(values, [2])
+      assert.equal(pendingURLs().length, 1)
+    })
+
+    it('does not give a replacement subscription the tail of a snapshot being delivered', async t => {
+      const { fetchFn, respond } = createControllableFetch()
+      const client = new Client('http://localhost:8080', { fetch: fetchFn })
+      const sequence = client.consume('sequence')
+      let power = client.consume('power')
+      t.after(() => { sequence.stop(); power.stop() })
+      const readings = []
+      sequence.once('value', () => {
+        power.stop()
+        power = client.consume('power')
+        power.on('value', ({ value }) => readings.push(value))
       })
 
-      const sub1 = client.consume('temp')
-      const sub2 = client.consume('humidity')
-
       await tick()
-
-      // Queue: [initial-temp (no-wait), first-batch-poll (temp only), initial-humidity (no-wait)]
-      // Respond to the initial temp fetch and the first batch poll (temp-only).
-      // The loop then restarts with both names, recording a batch URL with temp+humidity.
-      respond({ registers: {} }) // initial temp
-      respond({ registers: {} }) // first batch poll (temp only) → triggers new poll with both names
+      respond({ registers: { sequence: { value: 1 }, power: { value: 5 } } })
       await tick()
+      assert.deepEqual(readings, [])
+      respond({ registers: { sequence: { value: 2 }, power: { value: 6 } } })
       await tick()
-
-      // Find poll calls (URLs with wait param) that include both names
-      const pollCalls = urlsCalled.filter(u => u.includes('wait='))
-      assert.ok(pollCalls.length >= 1, 'Should have at least one poll call')
-
-      const batchedPoll = pollCalls.find(u => {
-        const url = new URL(u)
-        const names = url.searchParams.getAll('name')
-        return names.includes('temp') && names.includes('humidity')
-      })
-      assert.ok(batchedPoll, 'Should have a batch poll containing both temp and humidity')
-
-      sub1.stop()
-      sub2.stop()
+      assert.deepEqual(readings, [6])
     })
 
     it('stop() unsubscribes from updates', async () => {

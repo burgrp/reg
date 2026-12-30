@@ -241,9 +241,9 @@ export class Client {
   // Consumer batching state
   #consumerSubs = new Map()       // name -> Set<ConsumerSubscription>
   #consumerLastValues = new Map() // name -> { value, metadata }
-  #consumerRevisions = new Map()  // name -> latest completed snapshot generation
-  #consumerPolling = false
-  #consumerAbort = null           // AbortController for in-flight poll
+  #consumerRevision = 0
+  #pendingConsumers = new Set()
+  #consumerAbort = null           // Shared by the initial snapshot and its poll loop
 
   // ConsumeAll state
   #consumeAllSubs = new Set()     // Set<ConsumeAllSubscription>
@@ -284,83 +284,70 @@ export class Client {
   /**
    * Subscribe to a register.
    *
-   * Immediately fetches the current value, then continuously polls for updates.
-   * Multiple calls for different registers share a single poll request.
+   * Synchronous subscriptions share both the initial read and the first poll.
    *
    * @param {string} name - Register name
    * @returns {ConsumerSubscription}
    */
   consume(name) {
     const sub = new ConsumerSubscription(this, name)
-
-    if (!this.#consumerSubs.has(name)) {
-      this.#consumerSubs.set(name, new Set())
-    }
-    this.#consumerSubs.get(name).add(sub)
-
-    // Create session abort controller before the initial fetch so it can be cancelled
-    if (!this.#consumerAbort || this.#consumerAbort.signal.aborted) {
-      this.#consumerAbort = new AbortController()
-    }
-
-    // Fetch initial value immediately (non-blocking), using session signal
-    const revision = this.#consumerRevisions.get(name) ?? 0
-    this.#fetchInitial(name, sub, this.#consumerAbort.signal, revision)
-
-    // Start shared polling loop if not already running
-    this.#ensureConsumerPolling()
-
+    // Don't join a snapshot whose value callbacks are still running.
+    this.#pendingConsumers.add(sub)
+    if (this.#pendingConsumers.size === 1) queueMicrotask(() => this.#startConsumerBatch())
     return sub
   }
 
-  async #fetchInitial(name, sub, signal, revision) {
+  #startConsumerBatch() {
+    if (this.#pendingConsumers.size === 0) return
+    for (const sub of this.#pendingConsumers) {
+      if (!this.#consumerSubs.has(sub.name)) this.#consumerSubs.set(sub.name, new Set())
+      this.#consumerSubs.get(sub.name).add(sub)
+    }
+    this.#pendingConsumers.clear()
+
+    // An older poll may only cover part of the new set of names.
+    this.#consumerAbort?.abort()
+    this.#consumerAbort = new AbortController()
+    const { signal } = this.#consumerAbort
+    this.#fetchInitial([...this.#consumerSubs.keys()], signal, this.#consumerRevision)
+    this.#runConsumerLoop(signal)
+  }
+
+  async #fetchInitial(names, signal, revision) {
+    let registers
     try {
-      const registers = await this.#consumerWire.getRegisters([name], null, signal)
-      if (sub.stopped || (this.#consumerRevisions.get(name) ?? 0) !== revision) return
-
-      const selected = Object.hasOwn(registers, name) ? { [name]: registers[name] } : {}
-      this.#distributeConsumerUpdates(selected, [name])
+      registers = await this.#consumerWire.getRegisters(names, null, signal)
     } catch {
-      if (signal.aborted || sub.stopped || (this.#consumerRevisions.get(name) ?? 0) !== revision) return
-      this.#invalidateConsumers([name])
+      if (!signal.aborted && this.#consumerRevision === revision) this.#invalidateConsumers(names)
+      return
     }
+    if (signal.aborted || this.#consumerRevision !== revision) return
+    this.#distributeConsumerUpdates(registers, names)
   }
 
-  #ensureConsumerPolling() {
-    if (this.#consumerPolling) return
-    if (!this.#consumerAbort || this.#consumerAbort.signal.aborted) {
-      this.#consumerAbort = new AbortController()
-    }
-    const controller = this.#consumerAbort
-    this.#consumerPolling = true
-    this.#runConsumerLoop(controller)
-  }
-
-  async #runConsumerLoop(controller) {
+  async #runConsumerLoop(signal) {
     const waitStr = `${this.consumerPollInterval / 1000}s`
-    while (this.#consumerSubs.size > 0) {
+    while (!signal.aborted) {
       const names = [...this.#consumerSubs.keys()]
-      const revisions = new Map(names.map(name => [name, this.#consumerRevisions.get(name) ?? 0]))
+      const revision = this.#consumerRevision
+      let registers
       try {
-        const registers = await this.#consumerWire.getRegisters(names, waitStr, controller.signal)
-        this.#distributeConsumerUpdates(registers, names)
-      } catch (err) {
-        if (controller.signal.aborted) break
-        this.#invalidateConsumers(names.filter(name =>
-          (this.#consumerRevisions.get(name) ?? 0) === revisions.get(name)
-        ))
+        registers = await this.#consumerWire.getRegisters(names, waitStr, signal)
+      } catch {
+        if (signal.aborted) return
+        if (this.#consumerRevision === revision) this.#invalidateConsumers(names)
         await sleep(1000)
+        continue
       }
+      if (signal.aborted) return
+      this.#distributeConsumerUpdates(registers, names)
     }
-    if (this.#consumerAbort === controller) this.#consumerAbort = null
-    this.#consumerPolling = false
-    if (this.#consumerSubs.size > 0) this.#ensureConsumerPolling()
   }
 
   #distributeConsumerUpdates(registers, requestedNames) {
+    this.#consumerRevision++
     const updates = new Map(Object.entries(registers))
     for (const name of requestedNames) {
-      this.#consumerRevisions.set(name, (this.#consumerRevisions.get(name) ?? 0) + 1)
       if (!updates.has(name)) {
         updates.set(name, { ...this.#consumerLastValues.get(name), value: null })
       }
@@ -397,13 +384,13 @@ export class Client {
   }
 
   _removeConsumer(name, sub) {
+    if (this.#pendingConsumers.delete(sub)) return
     const subs = this.#consumerSubs.get(name)
     if (!subs) return
     subs.delete(sub)
     if (subs.size === 0) {
       this.#consumerSubs.delete(name)
       this.#consumerLastValues.delete(name)
-      this.#consumerRevisions.set(name, (this.#consumerRevisions.get(name) ?? 0) + 1)
     }
     if (this.#consumerSubs.size === 0) {
       this.#consumerAbort?.abort()

@@ -41,11 +41,15 @@ Thin wrappers around the REST API with no reactive behaviour:
 
 Both constructors accept an optional custom `fetch` function for testing.
 
+For related values, use a single `ProviderClient.setRegisters()` call.
+Servers with atomic provider batches commit that PUT as a unit. Separate
+`provide()` or `update()` calls are separate writes, not a transaction.
+
 ### High-Level Client (`src/client.js`)
 
 Event-driven, with batching optimisation:
 
-* Multiple `consume()` subscriptions share a **single** long-poll request.
+* Synchronous `consume()` calls share **one** initial snapshot and **one** long poll.
 * Multiple `provide()` subscriptions share a **single** change-request poll.
 * Providers automatically refresh their TTL at `ttl / 2` to prevent expiry.
 * Change detection avoids redundant events when values are unchanged.
@@ -98,8 +102,16 @@ const client = createClientFromEnv()
 
 ### `consume(name)` → `ConsumerSubscription`
 
-Subscribe to a register. Immediately emits the current value, then emits
-again on every change detected by long-polling.
+Subscribe to a register. The client collects active names in a microtask,
+then starts a no-wait GET and a long poll for the same set of names.
+Adding a subscription restarts these reads for the full set. Late responses
+from the previous set are ignored. A newer poll result also supersedes a
+delayed initial response.
+
+Each snapshot still emits individual `value` events synchronously. Subscribe
+to related fields together and defer combined calculations to a microtask
+so that all changes from that snapshot have been delivered. Polling observes
+current state, not necessarily every intermediate update.
 
 ```js
 const sub = client.consume('temperature')
